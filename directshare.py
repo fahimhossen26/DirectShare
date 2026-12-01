@@ -233,21 +233,31 @@ class ReverseTunnel:
             channel.close()
             self.slots.release()
 
-    def connect(self):
+    def connect(self, progress=lambda message: None):
         import paramiko  # Bundled by PyInstaller for Windows release.
+        progress('1/5 • Connecting to SSH server…')
         self.sock = socket.create_connection((HOST, 22), timeout=15)
         if self.stopped.is_set():
             self.sock.close()
             raise RuntimeError('Cancelled')
         t = self.transport = paramiko.Transport(self.sock)
+        t.banner_timeout = 15
+        t.auth_timeout = 15
+        t.channel_timeout = 15
+        progress('2/5 • SSH handshake and host verification…')
         t.start_client(timeout=15)
         key = t.get_remote_server_key()
         fingerprint = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
         if not hmac.compare_digest(HOST_KEYS.get(key.get_name(), ''), fingerprint):
             raise RuntimeError('Tunnel host key changed. Check official documentation before updating.')
+        progress('3/5 • Authenticating with tunnel provider…')
         t.auth_none('nokey')
         t.set_keepalive(20)
+        progress('4/5 • Requesting public forwarding…')
+        # Paramiko global and shell requests may wait indefinitely. The GUI's
+        # independent watchdog closes the transport on a startup timeout.
         t.request_port_forward('localhost', 80, self.forward)
+        progress('5/5 • Reading public URL…')
         session = self.session = t.open_session(timeout=15)
         session.invoke_shell()
         deadline = time.monotonic() + 30
@@ -273,7 +283,7 @@ def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox
     root = tk.Tk()
-    root.title('DirectShare 0.1.0 • Personal file sharing')
+    root.title('DirectShare 0.1.1 • Personal file sharing')
     root.geometry('660x420')
     root.minsize(560, 390)
     root.configure(bg='#111827')
@@ -321,15 +331,16 @@ def run_gui():
         except (OSError, ValueError) as exc:
             status.set(str(exc)); return
         tunnel = ReverseTunnel(server.server_port, share.stop)
-        state.update(share=share, server=server, tunnel=tunnel)
+        state.update(share=share, server=server, tunnel=tunnel, startup_deadline=time.monotonic()+95)
         ident = state['id']
         filename.set(f'{share.path.name}  •  {share.size / 1_000_000:.2f} MB')
         choose.configure(state='disabled'); stop_btn.configure(state='normal')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         def connect():
             try:
-                base = tunnel.connect()
+                base = tunnel.connect(lambda message: events.put((ident, 'progress', message)))
                 link = base + share.route
+                events.put((ident, 'progress', 'Checking public download link…'))
                 for attempt in range(4):
                     if share.stop.is_set(): return
                     try:
@@ -368,11 +379,17 @@ def run_gui():
             ident, kind, value = events.get_nowait()
             if ident != state['id']: continue
             if kind == 'ready':
+                state['startup_deadline'] = None
                 url.set(value); copy.configure(state='normal'); status.set('Online • Direct download link ready')
+            elif kind == 'progress':
+                status.set(value)
             else: stop(value)
         share = state['share']
         if share:
             if not share.valid(): stop('Link expired.')
+            elif state.get('startup_deadline') and time.monotonic() >= state['startup_deadline']:
+                stage = status.get()
+                stop('Connection timed out: ' + stage + ' Select & share to retry.')
             else:
                 active, sent, completed = share.snapshot(); now = time.monotonic()
                 rate = (sent-state['last']) / max(.01, now-state['tick']) / 1_000_000
