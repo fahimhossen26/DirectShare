@@ -77,4 +77,16 @@ class CloudEventTests(unittest.TestCase):
     def test_lookalike_rejected(self):
         self.assertIsNone(tunnel_url('{"type":"run.localhost.tunnel.registered","data":{"domain":"abc.lhr.life.example.org"}}'))
 
+class RegistrationMessageTests(unittest.TestCase):
+    def test_documented_text(self):
+        self.assertEqual(tunnel_url('937b45dd3c3a58.lhr.life tunneled with tls termination, https://937b45dd3c3a58.lhr.life'), 'https://937b45dd3c3a58.lhr.life')
+    def test_json_message(self):
+        self.assertEqual(tunnel_url('{"type":"run.localhost.tunnel.registered","data":{"address":"","message":"abc123.lhr.life tunneled with tls termination, https://abc123.lhr.life","port":80,"requested_address":""}}'), 'https://abc123.lhr.life')
+    def test_mismatched_message(self):
+        self.assertIsNone(tunnel_url('abc.lhr.life tunneled with tls termination, https://other.lhr.life'))
+    def test_unrelated_banner(self):
+        self.assertIsNone(tunnel_url('Visit https://abc.lhr.life for help'))
+    def test_lookalike_message(self):
+        self.assertIsNone(tunnel_url('abc.lhr.life tunneled with tls termination, https://abc.lhr.life.example.org'))
+
 if __name__ == '__main__': unittest.main()
