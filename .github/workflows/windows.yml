@@ -1,0 +1,27 @@
+name: Build Windows EXE
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-build.txt
+      - run: python -m unittest -v
+      - run: python -m PyInstaller --clean --noconfirm --onefile --windowed --name DirectShare --collect-all paramiko directshare.py
+      - name: SHA256
+        shell: pwsh
+        run: (Get-FileHash dist/DirectShare.exe -Algorithm SHA256).Hash | Set-Content dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DirectShare-Windows-x64
+          path: |
+            dist/DirectShare.exe
+            dist/SHA256.txt
