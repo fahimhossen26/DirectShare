@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from directshare import Share, FileServer, byte_range
+from directshare import Share, FileServer, byte_range, tunnel_url
 
 class FileTests(unittest.TestCase):
     def setUp(self):
@@ -48,4 +48,18 @@ class FileTests(unittest.TestCase):
     def test_traversal(self):
         self.assertEqual(self.request(path=self.share.route+'/../../sample.txt')[0],404)
 
+class TunnelURLTests(unittest.TestCase):
+    def test_plain(self):
+        self.assertEqual(tunnel_url('https://abc123.lhr.life'), 'https://abc123.lhr.life')
+    def test_json(self):
+        self.assertEqual(tunnel_url('{"url":"https://abc123.lhr.rocks"}'), 'https://abc123.lhr.rocks')
+    def test_bare(self):
+        self.assertEqual(tunnel_url('abc123.lhr.life tunneled'), 'https://abc123.lhr.life')
+    def test_ansi(self):
+        self.assertEqual(tunnel_url('\x1b[32mhttps://abc123.lhr.life\x1b[0m'), 'https://abc123.lhr.life')
+    def test_untrusted(self):
+        self.assertIsNone(tunnel_url('https://abc123.lhr.life.example.org'))
+        self.assertIsNone(tunnel_url('https://example.org'))
+
 if __name__ == '__main__': unittest.main()
+
