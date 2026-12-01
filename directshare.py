@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import queue
@@ -14,7 +15,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 HOST = 'localhost.run'
 HOST_KEYS = {
@@ -181,10 +183,26 @@ class FileServer(ThreadingHTTPServer):
 
 
 def tunnel_url(text):
-    # Accept only provider-owned HTTPS endpoints, not arbitrary output URLs.
+    """Only accept a successful forwarding event, never a welcome/banner URL."""
     clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
-    match = re.search(r'(?<![A-Za-z0-9./-])(?:https://)?([A-Za-z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run))(?![A-Za-z0-9.-])', clean)
-    return 'https://' + match.group(1).lower() if match else None
+    for line in clean.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(event, dict) or event.get('event') != 'tcpip-forward':
+            continue
+        if event.get('status', 'success') != 'success':
+            continue
+        address = event.get('address')
+        if not isinstance(address, str):
+            continue
+        match = re.fullmatch(r'(?:https://)?([a-zA-Z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run))/?', address.strip())
+        if match:
+            host = match.group(1).lower()
+            if host not in ('admin.localhost.run', 'www.localhost.run'):
+                return 'https://' + host
+    return None
 
 
 class NativeTunnel:
@@ -395,17 +413,34 @@ class ReverseTunnel:
         return False
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def public_check(url, token):
-    # Confirm the generated URL actually reaches our server before announcing it.
-    with urlopen(Request(url, method='HEAD'), timeout=8) as res:
-        return res.status == 200 and hmac.compare_digest(res.headers.get('X-DirectShare', ''), token)
+    # Do not follow unexpected redirects or accept a proxy's error page.
+    opener = build_opener(NoRedirect())
+    try:
+        with opener.open(Request(url, method='HEAD'), timeout=8) as res:
+            if res.status != 200:
+                raise RuntimeError(f'HTTP {res.status}')
+            if not hmac.compare_digest(res.headers.get('X-DirectShare', ''), token):
+                raise RuntimeError('HTTP 200 but origin verification header missing or incorrect')
+            return True
+    except HTTPError as exc:
+        raise RuntimeError(f'HTTP {exc.code}: {exc.reason}') from None
+    except URLError as exc:
+        raise RuntimeError(f'Network/TLS error: {exc.reason}') from None
+
+
 
 
 def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox
     root = tk.Tk()
-    root.title('DirectShare 0.1.2 • Personal file sharing')
+    root.title('DirectShare 0.1.3 • Personal file sharing')
     root.geometry('660x420')
     root.minsize(560, 390)
     root.configure(bg='#111827')
@@ -461,19 +496,22 @@ def run_gui():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         def connect():
             try:
+                public_check(f'http://127.0.0.1:{server.server_port}' + share.route, share.token)
                 base = tunnel.connect(lambda message: events.put((ident, 'progress', message)))
                 link = base + share.route
                 events.put((ident, 'progress', 'Checking public download link…'))
+                last_error = 'No response'
                 for attempt in range(4):
                     if share.stop.is_set(): return
                     try:
                         if public_check(link, share.token):
                             events.put((ident, 'ready', link)); break
-                    except (OSError, ValueError):
-                        pass
-                    time.sleep(2)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        last_error = str(exc).replace(share.token, '[redacted]')[:160]
+                        events.put((ident, 'progress', f'Verifying {base} ({attempt+1}/4): {last_error}'))
+                    if share.stop.wait(2): return
                 else:
-                    raise RuntimeError('Public link could not be verified.')
+                    raise RuntimeError(f'{base}: {last_error}')
                 while not share.stop.wait(.5):
                     if not share.valid() or not tunnel.is_active():
                         events.put((ident, 'error', 'Link expired or tunnel disconnected. Select file again.')); break
