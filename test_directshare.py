@@ -65,4 +65,16 @@ class TunnelURLTests(unittest.TestCase):
         self.assertIsNone(tunnel_url('{"event":"tcpip-forward","address":"abc123.lhr.life.example.org"}'))
         self.assertIsNone(tunnel_url('{"event":"tcpip-forward","address":"admin.localhost.run"}'))
 
+class CloudEventTests(unittest.TestCase):
+    def test_registered(self):
+        self.assertEqual(tunnel_url('{"specversion":"1.0","type":"run.localhost.tunnel.registered","data":{"domain":"abc123.lhr.life"}}'), 'https://abc123.lhr.life')
+    def test_nested(self):
+        self.assertEqual(tunnel_url('{"type":"run.localhost.tunnel.registered","data":{"tunnel":{"address":"abc123.lhr.rocks:80"}}}'), 'https://abc123.lhr.rocks')
+    def test_source_ignored(self):
+        self.assertIsNone(tunnel_url('{"type":"run.localhost.tunnel.registered","source":"https://abc.lhr.life","data":{}}'))
+    def test_other_event_ignored(self):
+        self.assertIsNone(tunnel_url('{"type":"run.localhost.session.created","data":{"domain":"abc.lhr.life"}}'))
+    def test_lookalike_rejected(self):
+        self.assertIsNone(tunnel_url('{"type":"run.localhost.tunnel.registered","data":{"domain":"abc.lhr.life.example.org"}}'))
+
 if __name__ == '__main__': unittest.main()
