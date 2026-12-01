@@ -8,6 +8,8 @@ import queue
 import re
 import secrets
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -178,6 +180,112 @@ class FileServer(ThreadingHTTPServer):
         super().__init__(('127.0.0.1', 0), DownloadHandler)
 
 
+def tunnel_url(text):
+    # Accept only provider-owned HTTPS endpoints, not arbitrary output URLs.
+    clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    match = re.search(r'(?<![A-Za-z0-9./-])(?:https://)?([A-Za-z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run))(?![A-Za-z0-9.-])', clean)
+    return 'https://' + match.group(1).lower() if match else None
+
+
+class NativeTunnel:
+    """Use Windows' existing OpenSSH, without installing anything."""
+    def __init__(self, port, stopped, executable):
+        self.port, self.stopped, self.executable = port, stopped, executable
+        self.proc = None
+        self.temp = None
+        self.output = queue.Queue()
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=3)
+        if self.temp:
+            self.temp.cleanup()
+
+    def connect(self, progress=lambda message: None):
+        import paramiko
+        progress('1/4 • Verifying SSH server key…')
+        # Pin a host key from the documented fingerprints before giving it
+        # to OpenSSH; strict checking remains enabled for the real connection.
+        with socket.create_connection((HOST, 22), timeout=10) as sock:
+            t = paramiko.Transport(sock)
+            try:
+                t.banner_timeout = 10
+                t.start_client(timeout=10)
+                key = t.get_remote_server_key()
+                fp = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip('=')
+                if not hmac.compare_digest(HOST_KEYS.get(key.get_name(), ''), fp):
+                    raise RuntimeError('Tunnel host key verification failed.')
+                record = HOST + ' ' + key.get_name() + ' ' + key.get_base64() + '\n'
+            finally:
+                t.close()
+        if self.stopped.is_set():
+            raise RuntimeError('Cancelled')
+        self.temp = tempfile.TemporaryDirectory(prefix='DirectShare-')
+        known = Path(self.temp.name) / 'known_hosts'
+        known.write_text(record, encoding='ascii')
+        config = Path(self.temp.name) / 'ssh_config'
+        config.write_text('', encoding='ascii')
+        progress('2/4 • Opening native SSH tunnel…')
+        args = [str(self.executable), '-F', str(config), '-T',
+                '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+                '-o', 'UserKnownHostsFile="' + known.as_posix() + '"',
+                '-o', 'GlobalKnownHostsFile=none',
+                '-o', 'HostKeyAlgorithms=' + ('ssh-ed25519' if key.get_name() == 'ssh-ed25519' else 'rsa-sha2-512,rsa-sha2-256'),
+                '-o', 'ConnectTimeout=15', '-o', 'ExitOnForwardFailure=yes',
+                '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2',
+                '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
+                '-o', 'IdentityAgent=none', '-o', 'IdentitiesOnly=yes',
+                '-o', 'IdentityFile=none', '-o', 'NumberOfPasswordPrompts=0',
+                '-R', f'80:127.0.0.1:{self.port}', 'nokey@' + HOST,
+                '--', '--output', 'json']
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding='utf-8', errors='replace',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        def reader():
+            try:
+                for line in self.proc.stdout:
+                    self.output.put(line)
+            finally:
+                self.output.put(None)
+        threading.Thread(target=reader, daemon=True).start()
+        progress('3/4 • Waiting for public URL…')
+        deadline = time.monotonic() + 30
+        last = ''
+        while time.monotonic() < deadline and not self.stopped.is_set():
+            try:
+                line = self.output.get(timeout=.25)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            last = line.strip()[:180] or last
+            result = tunnel_url(line)
+            if result:
+                return result
+        raise RuntimeError('Native SSH did not return a URL. ' + last)
+
+    def is_active(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def changed(self, base):
+        while True:
+            try:
+                line = self.output.get_nowait()
+            except queue.Empty:
+                return False
+            if line is None:
+                return True
+            found = tunnel_url(line)
+            if found and found != base:
+                return True
+
+
 class ReverseTunnel:
     """SSH reverse HTTP forwarding; no external SSH executable needed."""
     def __init__(self, port, stopped):
@@ -259,18 +367,32 @@ class ReverseTunnel:
         t.request_port_forward('localhost', 80, self.forward)
         progress('5/5 • Reading public URL…')
         session = self.session = t.open_session(timeout=15)
-        session.invoke_shell()
+        session.exec_command('--output json')
         deadline = time.monotonic() + 30
         output = ''
         while time.monotonic() < deadline and t.is_active() and not self.stopped.is_set():
             for ready, recv in ((session.recv_ready, session.recv), (session.recv_stderr_ready, session.recv_stderr)):
                 if ready():
                     output = (output + recv(4096).decode('utf-8', 'replace'))[-16000:]
-            match = URL_PATTERN.search(output)
-            if match:
-                return match.group(0)
+            found = tunnel_url(output)
+            if found:
+                return found
             time.sleep(.1)
         raise RuntimeError('No public URL from tunnel provider. Check connection or try later.')
+
+
+    def is_active(self):
+        return self.transport is not None and self.transport.is_active()
+
+    def changed(self, base):
+        s = self.session
+        for ready, recv in ((s.recv_ready, s.recv), (s.recv_stderr_ready, s.recv_stderr)):
+            if ready():
+                msg = recv(8192).decode('utf-8', 'replace')
+                found = tunnel_url(msg)
+                if found and found != base:
+                    return True
+        return False
 
 
 def public_check(url, token):
@@ -283,7 +405,7 @@ def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox
     root = tk.Tk()
-    root.title('DirectShare 0.1.1 • Personal file sharing')
+    root.title('DirectShare 0.1.2 • Personal file sharing')
     root.geometry('660x420')
     root.minsize(560, 390)
     root.configure(bg='#111827')
@@ -330,7 +452,8 @@ def run_gui():
             share = Share(path); server = FileServer(share)
         except (OSError, ValueError) as exc:
             status.set(str(exc)); return
-        tunnel = ReverseTunnel(server.server_port, share.stop)
+        native = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'OpenSSH' / 'ssh.exe'
+        tunnel = NativeTunnel(server.server_port, share.stop, native) if os.name == 'nt' and native.is_file() else ReverseTunnel(server.server_port, share.stop)
         state.update(share=share, server=server, tunnel=tunnel, startup_deadline=time.monotonic()+95)
         ident = state['id']
         filename.set(f'{share.path.name}  •  {share.size / 1_000_000:.2f} MB')
@@ -352,15 +475,11 @@ def run_gui():
                 else:
                     raise RuntimeError('Public link could not be verified.')
                 while not share.stop.wait(.5):
-                    if not share.valid() or not tunnel.transport.is_active():
+                    if not share.valid() or not tunnel.is_active():
                         events.put((ident, 'error', 'Link expired or tunnel disconnected. Select file again.')); break
                     # Drain provider output; if its temporary hostname changes, revoke the old link.
-                    s = tunnel.session
-                    for ready, recv in ((s.recv_ready, s.recv), (s.recv_stderr_ready, s.recv_stderr)):
-                        if ready():
-                            msg = recv(8192).decode('utf-8', 'replace')
-                            if any(u != base for u in URL_PATTERN.findall(msg)):
-                                events.put((ident, 'error', 'Provider changed the link. Share again.')); return
+                    if tunnel.changed(base):
+                        events.put((ident, 'error', 'Provider changed the link. Share again.')); return
             except Exception as exc:
                 events.put((ident, 'error', f'Connection failed: {type(exc).__name__}: {exc}'))
             finally:
