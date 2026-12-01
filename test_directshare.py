@@ -1,0 +1,51 @@
+import http.client
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from directshare import Share, FileServer, byte_range
+
+class FileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / 'sample.txt'
+        self.path.write_bytes(b'0123456789')
+        self.share = Share(self.path)
+        self.server = FileServer(self.share)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+    def tearDown(self):
+        self.share.stop.set(); self.server.shutdown(); self.server.server_close(); self.temp.cleanup()
+    def request(self, method='GET', path=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        try:
+            conn.request(method, path or self.share.route, headers=headers or {})
+            r=conn.getresponse(); return r.status, dict(r.getheaders()), r.read()
+        finally: conn.close()
+    def test_full(self):
+        s,h,b=self.request(); self.assertEqual((s,b),(200,b'0123456789')); self.assertIn('attachment',h['Content-Disposition'])
+    def test_head(self):
+        s,h,b=self.request('HEAD'); self.assertEqual((s,h['Content-Length'],b),(200,'10',b''))
+    def test_partial(self):
+        s,h,b=self.request(headers={'Range':'bytes=2-5'}); self.assertEqual((s,h['Content-Range'],b),(206,'bytes 2-5/10',b'2345'))
+    def test_suffix(self):
+        self.assertEqual(self.request(headers={'Range':'bytes=-3'})[2],b'789')
+    def test_invalid(self):
+        self.assertEqual(self.request(headers={'Range':'bytes=100-101'})[0],416)
+    def test_no_listing(self):
+        self.assertEqual(self.request(path='/')[0],404)
+    def test_no_upload(self):
+        self.assertEqual(self.request('POST')[0],405)
+    def test_revoke(self):
+        self.share.stop.set(); self.assertEqual(self.request()[0],404)
+    def test_changed(self):
+        self.path.write_bytes(b'changed'); self.assertEqual(self.request()[0],409)
+    def test_empty_range(self):
+        self.assertEqual(byte_range(None,0),(0,-1,200))
+        with self.assertRaises(ValueError): byte_range('bytes=0-0',0)
+    def test_if_range(self):
+        self.assertEqual(self.request(headers={'Range':'bytes=1-2','If-Range':'"other"'})[0],200)
+    def test_traversal(self):
+        self.assertEqual(self.request(path=self.share.route+'/../../sample.txt')[0],404)
+
+if __name__ == '__main__': unittest.main()
