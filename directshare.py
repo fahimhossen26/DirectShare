@@ -183,50 +183,64 @@ class FileServer(ThreadingHTTPServer):
 
 
 def tunnel_url(text):
-    """Recognize registered tunnel events in current and legacy JSON formats."""
+    """Parse documented text output and registered JSON events."""
     clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
-
-    def strings(value, depth=0):
-        if depth > 8:
-            return
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, dict):
-            for child in value.values():
-                yield from strings(child, depth + 1)
-        elif isinstance(value, list):
-            for child in value:
-                yield from strings(child, depth + 1)
+    domain = r'[A-Za-z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run)'
+    blocked = {'admin.localhost.run', 'www.localhost.run', 'nextfe.localhost.run', 'cd.localhost.run'}
 
     def endpoint(value):
-        # The free provider may return a bare hostname, a URL or host:80.
-        match = re.fullmatch(
-            r'(?:https?://)?([a-zA-Z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run))(?::(?:80|443))?/?',
-            value.strip())
-        if match:
-            host = match.group(1).lower()
-            if host not in ('admin.localhost.run', 'www.localhost.run'):
-                return 'https://' + host
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(r'(?:https?://)?(' + domain + r')(?::(?:80|443))?/?', value.strip())
+        if match and match.group(1).lower() not in blocked:
+            return 'https://' + match.group(1).lower()
+        return None
+
+    def registration_message(value):
+        if not isinstance(value, str):
+            return None
+        # Official text example: HOST tunneled with tls termination, https://HOST
+        # Require the two hostnames to match. Do not trust links in banners.
+        match = re.search(r'(?<![A-Za-z0-9./-])(' + domain +
+                          r')(?::80)?\s+tunneled with tls termination,\s*https://(' +
+                          domain + r')(?::443)?/?(?![A-Za-z0-9./:-])', value, re.I)
+        if match and match.group(1).lower() == match.group(2).lower():
+            return endpoint(match.group(2))
+        return None
+
+    def addresses(value, depth=0):
+        if depth > 8:
+            return None
+        if isinstance(value, str):
+            return endpoint(value) or registration_message(value)
+        if isinstance(value, dict):
+            # Prefer the actual registered address and message over other fields.
+            for key in ('address', 'domain', 'hostname', 'url', 'message', 'tunnel'):
+                if key in value:
+                    candidate = addresses(value[key], depth + 1)
+                    if candidate:
+                        return candidate
         return None
 
     for line in clean.splitlines():
         try:
             event = json.loads(line)
         except (ValueError, TypeError):
+            candidate = registration_message(line)
+            if candidate:
+                return candidate
             continue
         if not isinstance(event, dict):
             continue
         if event.get('type') == 'run.localhost.tunnel.registered':
-            # CloudEvents envelope; never parse its source/session metadata.
             payload = event.get('data')
         elif event.get('event') == 'tcpip-forward' and event.get('status', 'success') == 'success':
             payload = event.get('address')
         else:
             continue
-        for value in strings(payload):
-            candidate = endpoint(value)
-            if candidate:
-                return candidate
+        candidate = addresses(payload)
+        if candidate:
+            return candidate
     return None
 
 
@@ -285,7 +299,7 @@ class NativeTunnel:
                 '-o', 'IdentityAgent=none', '-o', 'IdentitiesOnly=yes',
                 '-o', 'IdentityFile=none', '-o', 'NumberOfPasswordPrompts=0',
                 '-R', f'80:127.0.0.1:{self.port}', 'nokey@' + HOST,
-                '--', '--output', 'json']
+                '--', '--output', 'text']
         self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             encoding='utf-8', errors='replace',
@@ -314,7 +328,7 @@ class NativeTunnel:
                     keys = ', '.join(str(k)[:40] for k in data) if isinstance(data, dict) else type(data).__name__
                     last = f"Event: {event.get('type', event.get('event', 'unknown'))}; data fields: {keys}"[:180]
             except (ValueError, TypeError):
-                last = 'Non-JSON SSH response'
+                last = 'Text response received; no recognized registration line'
             result = tunnel_url(line)
             if result:
                 return result
@@ -417,7 +431,7 @@ class ReverseTunnel:
         t.request_port_forward('localhost', 80, self.forward)
         progress('5/5 • Reading public URL…')
         session = self.session = t.open_session(timeout=15)
-        session.exec_command('--output json')
+        session.exec_command('--output text')
         deadline = time.monotonic() + 30
         output = ''
         while time.monotonic() < deadline and t.is_active() and not self.stopped.is_set():
@@ -472,7 +486,7 @@ def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox
     root = tk.Tk()
-    root.title('DirectShare 0.1.4 • Personal file sharing')
+    root.title('DirectShare 0.1.5 • Personal file sharing')
     root.geometry('660x420')
     root.minsize(560, 390)
     root.configure(bg='#111827')
